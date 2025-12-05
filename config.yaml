@@ -1,0 +1,13 @@
+govCloud:
+  region: "us-gov-west-1"
+  centralAccountId: "111111111111" # Placeholder for GovCloud Central Logging Account ID
+  sourceAccountIds:
+    - "222222222222" # Placeholder for GovCloud Source Account ID 1
+    - "333333333333" # Placeholder for GovCloud Source Account ID 2
+
+publicCloud:
+  region: "us-east-1"
+  forwardingAccountId: "444444444444" # Placeholder for Public Forwarding Account ID
+  sourceAccountIds:
+    - "555555555555" # Placeholder for Public Source Account ID 1
+    - "666666666666" # Placeholder for Public Source Account ID 2

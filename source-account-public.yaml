@@ -1,0 +1,50 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  A reusable template for each public source account. It creates an IAM role
+  and a CloudWatch Logs Subscription Filter to stream error logs to the
+  central public forwarding Firehose.
+
+Parameters:
+  LogGroupName:
+    Type: String
+    Description: The name of the CloudWatch Log Group to subscribe to.
+  PublicForwardingAccountId:
+    Type: String
+    Description: The Account ID of the public forwarding account.
+  PublicFirehoseArn:
+    Type: String
+    Description: The ARN of the Kinesis Firehose in the public forwarding account.
+
+Resources:
+  LogStreamingIAMRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "PublicLogStreamingRole-${LogGroupName}"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: !Sub "logs.${AWS::Region}.amazonaws.com"
+            Action: "sts:AssumeRole"
+      Policies:
+        - PolicyName: "firehose-put-record"
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: "firehose:PutRecord"
+                Resource: !Ref PublicFirehoseArn
+              - Effect: Allow
+                Action: "iam:PassRole"
+                Resource: !GetAtt LogStreamingIAMRole.Arn
+
+  LogSubscriptionFilter:
+    Type: AWS::Logs::SubscriptionFilter
+    Properties:
+      LogGroupName: !Ref LogGroupName
+      FilterPattern: "?ERROR ?error ?Exception ?exception ?Failed ?failed ?Failure ?failure ?Traceback ?traceback"
+      DestinationArn: !Ref PublicFirehoseArn
+      RoleArn: !GetAtt LogStreamingIAMRole.Arn
+    DependsOn:
+      - LogStreamingIAMRole

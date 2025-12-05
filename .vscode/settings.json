@@ -1,0 +1,30 @@
+{
+    // Other settings...
+    "yaml.customTags": [
+        "!And sequence",
+        "!Base64 scalar",
+        "!Cidr scalar",
+        "!Condition scalar",
+        "!Equals sequence",
+        "!FindInMap sequence",
+        "!GetAtt", // "scalar" is default, but "sequence" can also be used
+        "!GetAtt scalar",
+        "!GetAtt sequence",
+        "!GetAZs scalar",
+        "!If sequence",
+        "!ImportValue scalar",
+        "!ImportValue sequence",
+        "!Join sequence",
+        "!Not sequence",
+        "!Or sequence",
+        "!Ref", // "scalar" is default
+        "!Ref scalar",
+        "!Select sequence",
+        "!Split sequence",
+        "!Sub", // "scalar" is default
+        "!Sub scalar",
+        "!Sub sequence",
+        "!Transform mapping",
+        "!ToJsonString scalar"
+    ]
+}

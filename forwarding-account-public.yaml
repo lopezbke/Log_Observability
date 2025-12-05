@@ -1,0 +1,178 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Creates the bridge infrastructure in the central public account. This includes
+  a Kinesis Firehose, a Lambda forwarder function, and necessary IAM roles.
+
+Parameters:
+  PublicSourceAccountIds:
+    Type: CommaDelimitedList
+    Description: A comma-separated list of public source account IDs.
+
+Resources:
+  PublicFirehose:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    Properties:
+      DeliveryStreamName: "Public-Forwarding-Log-Stream"
+      DeliveryStreamType: DirectPut
+      HttpEndpointDestinationConfiguration:
+        EndpointConfiguration:
+          Url: !GetAtt LambdaForwarder.Arn
+          AccessKey: "ignored" # Required but not used for Lambda destinations
+        # Cost-optimization: Larger buffer sizes reduce the number of Lambda invocations.
+        BufferingHints:
+          IntervalInSeconds: 300
+          SizeInMBs: 5
+        RetryOptions:
+          DurationInSeconds: 300
+        RoleARN: !GetAtt FirehoseToLambdaRole.Arn
+        S3BackupMode: FailedDataOnly
+        S3Configuration:
+          BucketARN: !Sub "arn:aws:s3:::failed-firehose-logs-${AWS::AccountId}"
+          RoleARN: !GetAtt FirehoseToLambdaRole.Arn
+          # Cost-optimization: Compressing data reduces S3 storage costs for failed records.
+          CompressionFormat: GZIP
+
+  FirehoseToLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: "Firehose-To-Lambda-Role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: "firehose.amazonaws.com"
+            Action: "sts:AssumeRole"
+      Policies:
+        - PolicyName: "lambda-invoke"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: "lambda:InvokeFunction"
+                Resource: !GetAtt LambdaForwarder.Arn
+
+  LambdaForwarder:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: "LogForwarderFunction"
+      Handler: "forwarder_lambda.handler"
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Runtime: "python3.9"
+      Code:
+        ZipFile: |
+          import json
+          import base64
+          import boto3
+          import os
+
+          def handler(event, context):
+              secrets_manager = boto3.client('secretsmanager')
+              secret_name = os.environ['SECRET_NAME']
+              
+              try:
+                  secret_value = secrets_manager.get_secret_value(SecretId=secret_name)
+                  credentials = json.loads(secret_value['SecretString'])
+                  
+                  s3_gov = boto3.client(
+                      's3',
+                      aws_access_key_id=credentials['AccessKeyId'],
+                      aws_secret_access_key=credentials['SecretAccessKey'],
+                      region_name=os.environ['GOVCLOUD_REGION']
+                  )
+                  
+                  bucket_name = os.environ['GOVCLOUD_BUCKET']
+                  
+                  for record in event['records']:
+                      payload = base64.b64decode(record['data'])
+                      
+                      # The key is derived from the approximate arrival timestamp
+                      # to ensure unique object names.
+                      key = f"public-logs/{context.aws_request_id}-{record['recordId']}.log"
+                      
+                      s3_gov.put_object(
+                          Bucket=bucket_name,
+                          Key=key,
+                          Body=payload
+                      )
+                          
+              except Exception as e:
+                  print(f"Error processing records: {e}")
+                  # Return failed records to Firehose for retry
+                  return {
+                      'records': [
+                          {
+                              'recordId': rec['recordId'],
+                              'result': 'DeliveryFailed'
+                          } for rec in event['records']
+                      ]
+                  }
+
+              return {
+                  'records': [
+                      {
+                          'recordId': rec['recordId'],
+                          'result': 'Ok'
+                      } for rec in event['records']
+                  ]
+              }
+
+      Environment:
+        Variables:
+          SECRET_NAME: "CrossPartitionLogIngestUser/accesskey"
+          GOVCLOUD_REGION: "us-gov-west-1" # This should be a parameter in a real deployment
+          GOVCLOUD_BUCKET: "govcloud-central-logs-111111111111" # This should be a parameter
+      Timeout: 60
+
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: "Lambda-Forwarder-Execution-Role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: "lambda.amazonaws.com"
+            Action: "sts:AssumeRole"
+      Policies:
+        - PolicyName: "lambda-logs-secrets"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - "logs:CreateLogGroup"
+                  - "logs:CreateLogStream"
+                  - "logs:PutLogEvents"
+                Resource: "*"
+              - Effect: Allow
+                Action: "secretsmanager:GetSecretValue"
+                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:CrossPartitionLogIngestUser/accesskey-*"
+
+  PublicLogIngestionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: "PublicLogIngestionRole"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Ref PublicSourceAccountIds
+            Action: "sts:AssumeRole"
+      Policies:
+        - PolicyName: "firehose-put-record"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: "firehose:PutRecord"
+                Resource: !GetAtt PublicFirehose.Arn
+
+Outputs:
+  PublicFirehoseArn:
+    Description: "ARN of the Public Kinesis Firehose"
+    Value: !GetAtt PublicFirehose.Arn
+    Export:
+      Name: PublicFirehoseArn
