@@ -1,178 +1,118 @@
-AWSTemplateFormatVersion: '2010-09-09'
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
 Description: >
-  Creates the bridge infrastructure in the central public account. This includes
-  a Kinesis Firehose, a Lambda forwarder function, and necessary IAM roles.
+  Creates the bridge infrastructure in the central public account. This includes a
+  scheduled Lambda function to pull logs from source accounts and forward them
+  to the GovCloud S3 bucket.
 
 Parameters:
   PublicSourceAccountIds:
     Type: CommaDelimitedList
     Description: A comma-separated list of public source account IDs.
+  GovCloudCentralAccountId:
+    Type: String
+    Description: The Account ID of the central GovCloud logging account.
+  GovCloudRegion:
+    Type: String
+    Description: The AWS region of the GovCloud central account (e.g., us-gov-west-1).
+  LogGroupNames:
+    Type: String
+    Description: Comma-separated list of log group names to query in source accounts.
+    Default: "/aws/lambda/my-app,/ecs/my-service"
+  # The following parameters are removed because SAM CLI will handle code location.
+  # LambdaCodeS3Bucket:
+  #   Type: String
+  #   Description: The S3 bucket containing the packaged Lambda code.
+  # LambdaCodeS3Key:
+  #   Type: String
+  #   Description: The S3 key for the packaged Lambda code (.zip file).
 
 Resources:
-  PublicFirehose:
-    Type: AWS::KinesisFirehose::DeliveryStream
+  StateManagementParameter:
+    Type: AWS::SSM::Parameter
     Properties:
-      DeliveryStreamName: "Public-Forwarding-Log-Stream"
-      DeliveryStreamType: DirectPut
-      HttpEndpointDestinationConfiguration:
-        EndpointConfiguration:
-          Url: !GetAtt LambdaForwarder.Arn
-          AccessKey: "ignored" # Required but not used for Lambda destinations
-        # Cost-optimization: Larger buffer sizes reduce the number of Lambda invocations.
-        BufferingHints:
-          IntervalInSeconds: 300
-          SizeInMBs: 5
-        RetryOptions:
-          DurationInSeconds: 300
-        RoleARN: !GetAtt FirehoseToLambdaRole.Arn
-        S3BackupMode: FailedDataOnly
-        S3Configuration:
-          BucketARN: !Sub "arn:aws:s3:::failed-firehose-logs-${AWS::AccountId}"
-          RoleARN: !GetAtt FirehoseToLambdaRole.Arn
-          # Cost-optimization: Compressing data reduces S3 storage costs for failed records.
-          CompressionFormat: GZIP
+      Name: "/log-ingestion/last-processed-timestamp-public"
+      Type: String
+      Value: "0"
+      Description: "Timestamp of the last successfully processed log for the public ingestion Lambda."
 
-  FirehoseToLambdaRole:
-    Type: AWS::IAM::Role
+  LogForwardingLambda:
+    Type: AWS::Serverless::Function
     Properties:
-      RoleName: "Firehose-To-Lambda-Role"
-      AssumeRolePolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: "firehose.amazonaws.com"
-            Action: "sts:AssumeRole"
-      Policies:
-        - PolicyName: "lambda-invoke"
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Effect: Allow
-                Action: "lambda:InvokeFunction"
-                Resource: !GetAtt LambdaForwarder.Arn
-
-  LambdaForwarder:
-    Type: AWS::Lambda::Function
-    Properties:
-      FunctionName: "LogForwarderFunction"
-      Handler: "forwarder_lambda.handler"
+      FunctionName: "Public-Log-Forwarding-Function"
+      Handler: "log_ingestion_lambda.handler"
       Role: !GetAtt LambdaExecutionRole.Arn
-      Runtime: "python3.9"
-      Code:
-        ZipFile: |
-          import json
-          import base64
-          import boto3
-          import os
-
-          def handler(event, context):
-              secrets_manager = boto3.client('secretsmanager')
-              secret_name = os.environ['SECRET_NAME']
-              
-              try:
-                  secret_value = secrets_manager.get_secret_value(SecretId=secret_name)
-                  credentials = json.loads(secret_value['SecretString'])
-                  
-                  s3_gov = boto3.client(
-                      's3',
-                      aws_access_key_id=credentials['AccessKeyId'],
-                      aws_secret_access_key=credentials['SecretAccessKey'],
-                      region_name=os.environ['GOVCLOUD_REGION']
-                  )
-                  
-                  bucket_name = os.environ['GOVCLOUD_BUCKET']
-                  
-                  for record in event['records']:
-                      payload = base64.b64decode(record['data'])
-                      
-                      # The key is derived from the approximate arrival timestamp
-                      # to ensure unique object names.
-                      key = f"public-logs/{context.aws_request_id}-{record['recordId']}.log"
-                      
-                      s3_gov.put_object(
-                          Bucket=bucket_name,
-                          Key=key,
-                          Body=payload
-                      )
-                          
-              except Exception as e:
-                  print(f"Error processing records: {e}")
-                  # Return failed records to Firehose for retry
-                  return {
-                      'records': [
-                          {
-                              'recordId': rec['recordId'],
-                              'result': 'DeliveryFailed'
-                          } for rec in event['records']
-                      ]
-                  }
-
-              return {
-                  'records': [
-                      {
-                          'recordId': rec['recordId'],
-                          'result': 'Ok'
-                      } for rec in event['records']
-                  ]
-              }
-
+      Runtime: python3.9
+      Timeout: 900
+      MemorySize: 256
+      CodeUri: ../src/log_ingestion/
       Environment:
         Variables:
-          SECRET_NAME: "CrossPartitionLogIngestUser/accesskey"
-          GOVCLOUD_REGION: "us-gov-west-1" # This should be a parameter in a real deployment
-          GOVCLOUD_BUCKET: "govcloud-central-logs-111111111111" # This should be a parameter
-      Timeout: 60
+          DESTINATION_BUCKET: !Sub "govcloud-central-logs-${GovCloudCentralAccountId}"
+          GOVCLOUD_REGION: !Ref GovCloudRegion
+          STATE_SSM_PARAMETER_NAME: !Ref StateManagementParameter
+          SECRET_NAME: "CrossPartitionLogIngestUser/accesskey" # Manual prerequisite
+          LOG_GROUP_NAMES: !Ref LogGroupNames
+          SOURCE_ACCOUNT_IDS: !Join [",", !Ref PublicSourceAccountIds]
+          SOURCE_ROLE_TO_ASSUME_ARN_TEMPLATE: !Sub "arn:${AWS::Partition}:iam::${SourceAccountId}:role/LogQueryRole"
+          LOG_QUERY: "?ERROR ?error ?Exception ?exception ?Failed ?failed ?Failure ?failure ?Traceback ?traceback"
+          SCHEDULE_INTERVAL_MINUTES: "60"
+          PARTITION_PREFIX: "public"
 
   LambdaExecutionRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: "Lambda-Forwarder-Execution-Role"
+      RoleName: "Public-Log-Forwarding-Lambda-Role"
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
           - Effect: Allow
             Principal:
-              Service: "lambda.amazonaws.com"
+              Service: lambda.amazonaws.com
             Action: "sts:AssumeRole"
       Policies:
-        - PolicyName: "lambda-logs-secrets"
+        - PolicyName: "lambda-execution-policy"
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
               - Effect: Allow
                 Action:
-                  - "logs:CreateLogGroup"
-                  - "logs:CreateLogStream"
-                  - "logs:PutLogEvents"
-                Resource: "*"
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${LogForwardingLambda}:*"
               - Effect: Allow
-                Action: "secretsmanager:GetSecretValue"
+                Action: secretsmanager:GetSecretValue
                 Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:CrossPartitionLogIngestUser/accesskey-*"
-
-  PublicLogIngestionRole:
-    Type: AWS::IAM::Role
-    Properties:
-      RoleName: "PublicLogIngestionRole"
-      AssumeRolePolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal:
-              AWS: !Ref PublicSourceAccountIds
-            Action: "sts:AssumeRole"
-      Policies:
-        - PolicyName: "firehose-put-record"
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
               - Effect: Allow
-                Action: "firehose:PutRecord"
-                Resource: !GetAtt PublicFirehose.Arn
+                Action:
+                  - ssm:GetParameter
+                  - ssm:PutParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${StateManagementParameter.Name}"
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !Sub "arn:${AWS::Partition}:iam::*:role/LogQueryRole"
+
+  EventBridgeScheduleRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: "Public-Log-Ingestion-Schedule"
+      Description: "Triggers the log forwarding Lambda every hour"
+      ScheduleExpression: "rate(1 hour)"
+      State: "ENABLED"
+      Targets:
+        - Arn: !GetAtt LogForwardingLambda.Arn
+          Id: "LogForwardingLambdaTarget"
+
+  EventBridgeLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt LogForwardingLambda.Arn
+      Action: "lambda:InvokeFunction"
+      Principal: "events.amazonaws.com"
+      SourceArn: !GetAtt EventBridgeScheduleRule.Arn
 
 Outputs:
-  PublicFirehoseArn:
-    Description: "ARN of the Public Kinesis Firehose"
-    Value: !GetAtt PublicFirehose.Arn
-    Export:
-      Name: PublicFirehoseArn
+  LogForwardingLambdaName:
+    Description: "Name of the Public Log Forwarding Lambda function"
+    Value: !Ref LogForwardingLambda

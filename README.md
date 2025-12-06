@@ -4,12 +4,12 @@ This project provides a set of CloudFormation templates to create a secure, mult
 
 ## Architecture
 
-The solution uses a combination of CloudWatch Logs, Kinesis Data Firehose, Lambda, and IAM to achieve cross-partition log shipping.
+The solution uses a scheduled, "pull"-based architecture with Amazon EventBridge, AWS Lambda, CloudWatch Logs Insights, and IAM to achieve cross-partition log shipping. This model avoids real-time streaming services in favor of periodic batch ingestion, which simplifies the architecture and reduces cost.
 
-- **GovCloud Source Accounts**: Use a CloudWatch Logs Subscription Filter to send error logs directly to a Kinesis Firehose in the central GovCloud account.
-- **Public Source Accounts**: Use a CloudWatch Logs Subscription Filter to send error logs to a Kinesis Firehose in a "forwarding" public account.
-- **Public Forwarding Account**: This Firehose is configured to trigger a Lambda function. The Lambda function assumes an IAM role to retrieve credentials for a cross-partition IAM user. These credentials are used to write the logs to the central S3 bucket in GovCloud.
-- **GovCloud Central Account**: Hosts the central S3 bucket, a Kinesis Firehose for GovCloud logs, and the IAM user that grants write access to the public partition's Lambda function.
+- **Intra-Partition (GovCloud)**: An EventBridge rule in the central GovCloud account triggers a Lambda function on a schedule. This function queries error logs from the GovCloud source accounts for a specific time window and writes them directly to the central S3 bucket.
+- **Cross-Partition (Public to GovCloud)**: A similar EventBridge rule in a "forwarding" public account triggers a Lambda function. This function queries error logs from public source accounts. It then retrieves credentials for a cross-partition IAM user from AWS Secrets Manager and uses them to write the logs to the central S3 bucket in GovCloud.
+- **State Management**: To avoid ingesting duplicate logs, the Lambda functions use AWS Systems Manager (SSM) Parameter Store to save the timestamp of the last log processed. On the next run, the function queries for logs created after that timestamp.
+- **Central GovCloud Account**: Hosts the central S3 bucket, the intra-partition ingestion Lambda, and the IAM user that grants write access to the public partition's Lambda function.
 
 ## Configuration
 
@@ -49,6 +49,23 @@ Before deploying the CloudFormation stacks, you must perform one manual step:
 
 This secret provides the Lambda function in the public partition with the necessary permissions to write to the S3 bucket in the GovCloud partition.
 
+## Build and Deployment using AWS SAM
+
+This project is structured as an AWS Serverless Application Model (SAM) project. The SAM CLI simplifies the build and deployment process by automatically packaging the Lambda code, uploading it to S3, and deploying the CloudFormation stacks.
+
+### Prerequisites
+
+- Install the [AWS SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/serverless-sam-cli-install.html).
+- Configure AWS CLI profiles for each of your accounts (e.g., `gov-central-account`, `public-forwarding-account`, etc.).
+
+### Build Step
+
+The `sam build` command compiles your application and places the build artifacts in the `.aws-sam` directory. Run this command from the root of the project.
+
+```bash
+sam build
+```
+
 ## Deployment Order
 
 The CloudFormation templates must be deployed in the following order:
@@ -58,52 +75,64 @@ The CloudFormation templates must be deployed in the following order:
     -   **Action**: Create Stack
     -   **Parameters**:
         -   `PublicForwardingAccountId`: The ID of the public forwarding account (`publicCloud.forwardingAccountId`).
+        -   `GovCloudSourceAccountIds`: A comma-separated string of all GovCloud source account IDs.
+        -   `LogGroupNames`: A comma-separated list of log groups to query.
 
 2.  **`forwarding-account-public.yaml`**:
     -   **Account**: Public Forwarding Account (`publicCloud.forwardingAccountId`)
     -   **Action**: Create Stack
     -   **Parameters**:
         -   `PublicSourceAccountIds`: A comma-separated string of all public source account IDs (`publicCloud.sourceAccountIds`).
+        -   `GovCloudCentralAccountId`: The ID of the GovCloud central account (`govCloud.centralAccountId`).
+        -   `GovCloudRegion`: The region of the GovCloud central account.
+        -   `LogGroupNames`: A comma-separated list of log groups to query.
 
 3.  **`source-account-gov.yaml`**:
     -   **Account**: Each GovCloud Source Account (`govCloud.sourceAccountIds`)
-    -   **Action**: Create Stack (one stack per log group you want to monitor)
+    -   **Action**: Create Stack
     -   **Parameters**:
-        -   `LogGroupName`: The name of the CloudWatch Log Group.
         -   `GovCloudCentralAccountId`: The ID of the GovCloud central account (`govCloud.centralAccountId`).
-        -   `GovCloudFirehoseArn`: The ARN of the Firehose from the output of the `central-account-gov.yaml` stack.
 
 4.  **`source-account-public.yaml`**:
     -   **Account**: Each Public Source Account (`publicCloud.sourceAccountIds`)
-    -   **Action**: Create Stack (one stack per log group you want to monitor)
+    -   **Action**: Create Stack
     -   **Parameters**:
-        -   `LogGroupName`: The name of the CloudWatch Log Group.
         -   `PublicForwardingAccountId`: The ID of the public forwarding account (`publicCloud.forwardingAccountId`).
-        -   `PublicFirehoseArn`: The ARN of the Firehose from the output of the `forwarding-account-public.yaml` stack.
 
 ## Example Deployment Script Logic
 
-A deployment script would parse the `config.yaml` file and use the AWS CLI to create the stacks. Here is a conceptual example of how you might pass parameters.
+A deployment script would parse the `config.yaml` file and use the `sam deploy` command. This command handles uploading the code and creating/updating the CloudFormation stack in one step.
 
 ```bash
-# Assumes you have configured AWS CLI profiles for each account
+# Assumes you have run 'sam build' and configured AWS CLI profiles.
 
 # 1. Deploy central-account-gov.yaml
-aws cloudformation create-stack \
+sam deploy \
+  --template-file .aws-sam/build/central-account-gov.yaml \
   --stack-name CentralLoggingInfrastructure \
-  --template-body file://central-account-gov.yaml \
-  --parameters ParameterKey=PublicForwardingAccountId,ParameterValue=<public_forwarding_account_id> \
+  --s3-bucket <your-gov-deployment-bucket> \
+  --capabilities CAPABILITY_IAM \
+  --parameter-overrides \
+    PublicForwardingAccountId=<...> \
+    GovCloudSourceAccountIds=<...> \
   --profile gov-central-account
 
-# (Wait for stack completion and get Firehose ARN output)
+# 2. Deploy forwarding-account-public.yaml
+sam deploy \
+  --template-file .aws-sam/build/forwarding-account-public.yaml \
+  --stack-name PublicForwardingInfrastructure \
+  --s3-bucket <your-public-deployment-bucket> \
+  --capabilities CAPABILITY_IAM \
+  --parameter-overrides \
+    PublicSourceAccountIds=<...> \
+    GovCloudCentralAccountId=<...> \
+    GovCloudRegion=<...> \
+  --profile public-forwarding-account
 
-# 2. Deploy source-account-gov.yaml for each source and log group
+# 3. Deploy source account roles using standard CloudFormation
 aws cloudformation create-stack \
-  --stack-name MyGovApp-LogErrorSubscription \
+  --stack-name CentralLogQueryRole \
   --template-body file://source-account-gov.yaml \
-  --parameters \
-      ParameterKey=LogGroupName,ParameterValue=/my/gov/app/log/group \
-      ParameterKey=GovCloudCentralAccountId,ParameterValue=<gov_central_account_id> \
-      ParameterKey=GovCloudFirehoseArn,ParameterValue=<gov_firehose_arn> \
+  --parameters ParameterKey=GovCloudCentralAccountId,ParameterValue=<...> \
   --profile gov-source-account-1
 ```

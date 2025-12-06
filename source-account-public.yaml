@@ -1,50 +1,33 @@
-AWSTemplateFormatVersion: '2010-09-09'
+AWSTemplateFormatVersion: "2010-09-09"
 Description: >
-  A reusable template for each public source account. It creates an IAM role
-  and a CloudWatch Logs Subscription Filter to stream error logs to the
-  central public forwarding Firehose.
+  Creates a cross-account IAM role in a public source account. This role
+  is assumed by the central log forwarding Lambda to query CloudWatch Logs.
 
 Parameters:
-  LogGroupName:
-    Type: String
-    Description: The name of the CloudWatch Log Group to subscribe to.
   PublicForwardingAccountId:
     Type: String
     Description: The Account ID of the public forwarding account.
-  PublicFirehoseArn:
-    Type: String
-    Description: The ARN of the Kinesis Firehose in the public forwarding account.
 
 Resources:
-  LogStreamingIAMRole:
+  LogQueryRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: !Sub "PublicLogStreamingRole-${LogGroupName}"
+      RoleName: "LogQueryRole"
       AssumeRolePolicyDocument:
-        Version: '2012-10-17'
+        Version: "2012-10-17"
         Statement:
           - Effect: Allow
             Principal:
-              Service: !Sub "logs.${AWS::Region}.amazonaws.com"
+              AWS: !Sub "arn:${AWS::Partition}:iam::${PublicForwardingAccountId}:role/Public-Log-Forwarding-Lambda-Role"
             Action: "sts:AssumeRole"
       Policies:
-        - PolicyName: "firehose-put-record"
+        - PolicyName: "cloudwatch-logs-query-access"
           PolicyDocument:
-            Version: '2012-10-17'
+            Version: "2012-10-17"
             Statement:
               - Effect: Allow
-                Action: "firehose:PutRecord"
-                Resource: !Ref PublicFirehoseArn
-              - Effect: Allow
-                Action: "iam:PassRole"
-                Resource: !GetAtt LogStreamingIAMRole.Arn
-
-  LogSubscriptionFilter:
-    Type: AWS::Logs::SubscriptionFilter
-    Properties:
-      LogGroupName: !Ref LogGroupName
-      FilterPattern: "?ERROR ?error ?Exception ?exception ?Failed ?failed ?Failure ?failure ?Traceback ?traceback"
-      DestinationArn: !Ref PublicFirehoseArn
-      RoleArn: !GetAtt LogStreamingIAMRole.Arn
-    DependsOn:
-      - LogStreamingIAMRole
+                Action:
+                  - "logs:StartQuery"
+                  - "logs:GetQueryResults"
+                  - "logs:StopQuery"
+                Resource: "*"

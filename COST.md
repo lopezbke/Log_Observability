@@ -9,42 +9,43 @@ This document breaks down how each AWS service in this solution generates costs.
 ### 1. AWS CloudWatch Logs
 
 CloudWatch Logs has two primary cost components:
+-   **Ingestion & Storage**: These are standard costs for any application logging to CloudWatch. Our solution does not alter these initial costs.
+-   **Logs Insights Queries**: You are charged based on the amount of data scanned by the queries run by the Lambda function.
+    -   **In Our Solution**: This is a new, primary cost driver. We mitigate this by:
+        1.  **Narrow Time Ranges**: The scheduled Lambda queries a small, recent time window (e.g., the last hour), which limits the amount of data scanned per run.
+        2.  **Targeted Log Groups**: Queries are run only against specified log groups, not all logs in an account.
 
--   **Ingestion**: You are charged per GB of log data ingested into CloudWatch.
-    -   **In Our Solution**: This is a primary cost driver. However, we mitigate this by using a specific filter pattern (`?ERROR ?error...`) at the source. This ensures that only relevant error logs are sent from the source applications, significantly reducing the volume of ingested data compared to sending all logs.
--   **Storage**: You are charged per GB-month for any logs you choose to store in CloudWatch Logs.
-    -   **In Our Solution**: This cost is minimal. We are not archiving logs within CloudWatch itself; instead, we are immediately streaming them to Kinesis Firehose. Therefore, we only incur storage costs for the short duration logs are held before streaming.
-
-### 2. AWS Kinesis Data Firehose
-
-Firehose pricing is straightforward and based on the volume of data you process.
-
--   **Ingestion Volume**: The primary cost is per GB of data ingested into the Firehose delivery stream.
-    -   **In Our Solution**: We have two Firehose streams (one in GovCloud, one in the public region). The cost is directly proportional to the volume of error logs that pass through the CloudWatch filter. By enabling GZIP compression on the Firehose streams, we reduce the amount of data written to S3, which lowers downstream storage costs.
-
-### 3. AWS S3 (Simple Storage Service)
+### 2. AWS S3 (Simple Storage Service)
 
 S3 costs are driven by storage volume, storage class, and the number of requests.
 
 -   **Storage**: You are charged per GB-month based on the storage class used.
     -   **In Our Solution**: This is a significant long-term cost driver. We manage this by:
-        1.  **Compression**: Firehose compresses the data using GZIP, reducing the storage footprint in S3.
+        1.  **Compression**: The Lambda function compresses the data using GZIP before writing to S3, reducing the storage footprint.
         2.  **Lifecycle Policy**: We automatically transition logs from the S3 Standard class to the more cost-effective S3 Glacier storage class after 180 days (6 months), significantly reducing long-term archival costs.
 -   **Requests & Data Transfer**: You are charged for actions like `PUT`, `GET`, `LIST`, and for data transferred out of an S3 region.
-    -   **In Our Solution**: The Lambda function in the public partition makes `PUT` requests to the S3 bucket in the GovCloud partition. While there are costs associated with cross-region data transfer, the overall data volume is minimized due to source filtering.
+    -   **In Our Solution**: The Lambda function in the public partition makes `PUT` requests to the S3 bucket in the GovCloud partition. While there are costs associated with cross-region data transfer, the overall data volume is minimized due to source filtering. The partitioned data structure also enables more efficient `LIST` operations for any downstream processing.
 
 ### 4. AWS Lambda
 
 Lambda pricing is based on the number of times the function is invoked and its execution duration.
-
--   **Requests**: You are charged a small amount for every million requests.
-    -   **In Our Solution**: The `LogForwarderFunction` is invoked by Kinesis Firehose. We have optimized this by increasing the Firehose buffer interval to 300 seconds (5 minutes) and the buffer size to 5MB. This batches more log data into a single payload, drastically reducing the total number of Lambda invocations needed to process the same volume of logs.
+-   **Requests**: You are charged for each invocation.
+    -   **In Our Solution**: The Lambda functions are invoked on a fixed schedule by Amazon EventBridge (e.g., once per hour). This results in a very low and predictable number of requests.
 -   **Duration (GB-seconds)**: You are charged for the total compute time your function uses, measured in GB-seconds.
-    -   **In Our Solution**: The forwarder function is lightweight. Its execution time is very short, as it primarily retrieves a secret and forwards data. This component of the cost is expected to be low.
+    -   **In Our Solution**: The function's duration will be longer than in the previous architecture, as it needs to initiate a query, poll for completion, retrieve results, and write to S3. The cost will depend on the volume of logs processed in each interval.
+
+### 5. Amazon EventBridge
+
+-   **Events**: You are charged per million events put to the event bus.
+    -   **In Our Solution**: We use a scheduled rule, which generates a very small number of events (e.g., 1 per hour per partition). This cost is typically negligible and often falls within the AWS Free Tier.
 
 ### 5. AWS Secrets Manager
 
 Secrets Manager costs are predictable and generally low for this architecture.
+
+### 6. AWS Systems Manager (SSM) Parameter Store
+-   **Standard Parameters**: Used for storing the last-processed timestamp.
+    -   **In Our Solution**: There is no additional charge for standard parameters or for the API interactions (`GetParameter`, `PutParameter`) at this scale. This component has a negligible cost.
 
 -   **Per Secret**: You are charged a monthly fee for each secret stored.
     -   **In Our Solution**: We store only one secret, so this is a small, fixed monthly cost.
@@ -54,8 +55,8 @@ Secrets Manager costs are predictable and generally low for this architecture.
 ---
 
 ## Summary of Implemented Cost Optimizations
-
-1.  **Log Filtering at Source**: Prevents non-error logs from ever entering the pipeline, providing the largest cost savings.
-2.  **Firehose Compression**: Reduces S3 storage costs by storing smaller, GZIP-compressed log files.
-3.  **Firehose Buffering**: Reduces Lambda costs by decreasing the number of invocations.
-4.  **S3 Lifecycle Management**: Reduces long-term storage costs by moving older logs to Glacier.
+1.  **Query-Based Filtering**: Minimizes data scanned by CloudWatch Logs Insights, directly reducing query costs.
+2.  **Lambda-Based Compression**: Reduces S3 storage costs by storing smaller, GZIP-compressed log files.
+3.  **S3 Lifecycle Management**: Reduces long-term storage costs by moving older logs to Glacier.
+4.  **Scheduled Invocations**: Creates a predictable, low-frequency invocation pattern for Lambda, minimizing request costs.
+5.  **S3 Data Partitioning**: Enables significant cost savings and performance improvements for downstream query services like Amazon Athena by reducing the amount of data scanned per query.

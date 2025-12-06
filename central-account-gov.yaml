@@ -1,13 +1,28 @@
-AWSTemplateFormatVersion: '2010-09-09'
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
 Description: >
   Creates the core resources in the central GovCloud logging account.
-  This includes the central S3 bucket, a Kinesis Firehose for GovCloud logs,
-  and the IAM User for cross-partition log ingestion.
+  This includes the central S3 bucket, a scheduled Lambda for log ingestion,
+  an IAM User for cross-partition access, and supporting IAM roles.
 
 Parameters:
   PublicForwardingAccountId:
     Type: String
     Description: The Account ID of the Public Cloud Forwarding Account.
+  GovCloudSourceAccountIds:
+    Type: CommaDelimitedList
+    Description: Comma-separated list of GovCloud source account IDs to pull logs from.
+  LogGroupNames:
+    Type: String
+    Description: Comma-separated list of log group names to query in source accounts.
+    Default: "/aws/lambda/my-app,/ecs/my-service"
+  # The following parameters are removed because SAM CLI will handle code location.
+  # LambdaCodeS3Bucket:
+  #   Type: String
+  #   Description: The S3 bucket containing the packaged Lambda code.
+  # LambdaCodeS3Key:
+  #   Type: String
+  #   Description: The S3 key for the packaged Lambda code (.zip file).
 
 Resources:
   CentralLogBucket:
@@ -34,68 +49,102 @@ Resources:
     Properties:
       Bucket: !Ref CentralLogBucket
       PolicyDocument:
-        Version: '2012-10-17'
+        Version: "2012-10-17"
         Statement:
-          - Sid: "AllowFirehoseAndCrossPartitionUser"
+          - Sid: "AllowLambdaAndCrossPartitionUser"
             Effect: Allow
             Principal:
               AWS:
-                - !GetAtt FirehoseIAMRole.Arn
+                - !GetAtt LogIngestionLambdaRole.Arn
                 - !GetAtt CrossPartitionLogIngestUser.Arn
             Action:
-              - "s3:AbortMultipartUpload"
-              - "s3:GetBucketLocation"
-              - "s3:GetObject"
-              - "s3:ListBucket"
-              - "s3:ListBucketMultipartUploads"
               - "s3:PutObject"
             Resource:
-              - !GetAtt CentralLogBucket.Arn
               - !Sub "${CentralLogBucket.Arn}/*"
 
-  GovCloudFirehose:
-    Type: AWS::KinesisFirehose::DeliveryStream
+  StateManagementParameter:
+    Type: AWS::SSM::Parameter
     Properties:
-      DeliveryStreamName: "GovCloud-Central-Log-Stream"
-      DeliveryStreamType: DirectPut
-      S3DestinationConfiguration:
-        BucketARN: !GetAtt CentralLogBucket.Arn
-        RoleARN: !GetAtt FirehoseIAMRole.Arn
-        BufferingHints:
-          IntervalInSeconds: 300
-          SizeInMBs: 5
-        # Cost-optimization: Compressing data reduces S3 storage costs.
-        CompressionFormat: GZIP
-        Prefix: "govcloud-logs/"
-        ErrorOutputPrefix: "govcloud-logs-errors/"
+      Name: "/log-ingestion/last-processed-timestamp-gov"
+      Type: String
+      Value: "0" # Initial value, will be updated by Lambda
+      Description: "Timestamp of the last successfully processed log for the GovCloud ingestion Lambda."
 
-  FirehoseIAMRole:
+  LogIngestionLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: "GovCloud-Log-Ingestion-Function"
+      Handler: "log_ingestion_lambda.handler"
+      Role: !GetAtt LogIngestionLambdaRole.Arn
+      Runtime: python3.9
+      Timeout: 900 # 15 minutes
+      MemorySize: 256
+      CodeUri: ../src/log_ingestion/
+      Environment:
+        Variables:
+          DESTINATION_BUCKET: !Ref CentralLogBucket
+          STATE_SSM_PARAMETER_NAME: !Ref StateManagementParameter
+          LOG_GROUP_NAMES: !Ref LogGroupNames
+          SOURCE_ACCOUNT_IDS: !Join [",", !Ref GovCloudSourceAccountIds]
+          SOURCE_ROLE_TO_ASSUME_ARN_TEMPLATE: !Sub "arn:${AWS::Partition}:iam::${SourceAccountId}:role/LogQueryRole"
+          LOG_QUERY: "?ERROR ?error ?Exception ?exception ?Failed ?failed ?Failure ?failure ?Traceback ?traceback"
+          SCHEDULE_INTERVAL_MINUTES: "60"
+          PARTITION_PREFIX: "govcloud"
+
+  LogIngestionLambdaRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: "GovCloud-Firehose-Role"
+      RoleName: "GovCloud-Log-Ingestion-Lambda-Role"
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
           - Effect: Allow
             Principal:
-              Service: "firehose.amazonaws.com"
+              Service: "lambda.amazonaws.com"
             Action: "sts:AssumeRole"
       Policies:
-        - PolicyName: "firehose-s3-access"
+        - PolicyName: "lambda-execution-policy"
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
               - Effect: Allow
                 Action:
-                  - "s3:AbortMultipartUpload"
-                  - "s3:GetBucketLocation"
-                  - "s3:GetObject"
-                  - "s3:ListBucket"
-                  - "s3:ListBucketMultipartUploads"
                   - "s3:PutObject"
                 Resource:
-                  - !GetAtt CentralLogBucket.Arn
                   - !Sub "${CentralLogBucket.Arn}/*"
+              - Effect: Allow
+                Action:
+                  - "logs:CreateLogGroup"
+                  - "logs:CreateLogStream"
+                  - "logs:PutLogEvents"
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${LogIngestionLambda}:*"
+              - Effect: Allow
+                Action:
+                  - "ssm:GetParameter"
+                  - "ssm:PutParameter"
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${StateManagementParameter.Name}"
+              - Effect: Allow
+                Action: "sts:AssumeRole"
+                Resource: !Sub "arn:${AWS::Partition}:iam::*:role/LogQueryRole"
+
+  EventBridgeScheduleRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: "GovCloud-Log-Ingestion-Schedule"
+      Description: "Triggers the log ingestion Lambda every hour"
+      ScheduleExpression: "rate(1 hour)"
+      State: "ENABLED"
+      Targets:
+        - Arn: !GetAtt LogIngestionLambda.Arn
+          Id: "LogIngestionLambdaTarget"
+
+  EventBridgeLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt LogIngestionLambda.Arn
+      Action: "lambda:InvokeFunction"
+      Principal: "events.amazonaws.com"
+      SourceArn: !GetAtt EventBridgeScheduleRule.Arn
 
   CrossPartitionLogIngestUser:
     Type: AWS::IAM::User
@@ -108,15 +157,10 @@ Resources:
             Statement:
               - Effect: Allow
                 Action:
-                  - "s3:PutObject"
-                Resource: !Sub "${CentralLogBucket.Arn}/public-logs/*"
+                  - s3:PutObject
+                Resource: !Sub "${CentralLogBucket.Arn}/public/*"
 
 Outputs:
-  GovCloudFirehoseArn:
-    Description: "ARN of the GovCloud Kinesis Firehose"
-    Value: !GetAtt GovCloudFirehose.Arn
-    Export:
-      Name: GovCloudFirehoseArn
   CrossPartitionLogIngestUserAccessKeySecretName:
     Description: "The name of the secret in Secrets Manager to store the access key for the CrossPartitionLogIngestUser. This is a manual step."
     Value: "CrossPartitionLogIngestUser/accesskey"
